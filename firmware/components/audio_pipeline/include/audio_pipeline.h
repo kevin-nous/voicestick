@@ -11,6 +11,8 @@ esp_err_t audio_pipeline_stop(bool wait_for_exit);
 esp_err_t audio_pipeline_start_offline(uint64_t unix_ms);
 /* True if the last offline capture ran out of storage. */
 bool audio_pipeline_store_full(void);
+/* ms since reset when the first offline packet was stored (0 if none this boot). */
+uint32_t audio_pipeline_first_packet_ms(void);
 bool audio_pipeline_is_running(void);
 uint16_t audio_pipeline_stream_id(void);
 uint32_t audio_pipeline_next_seq(void);

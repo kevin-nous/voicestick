@@ -57,6 +57,7 @@ static QueueHandle_t s_tx_queue;
 static bool s_offline;
 static uint64_t s_offline_unix_ms;
 static atomic_bool s_store_full;
+static uint32_t s_first_packet_ms; /* first offline packet stored since boot */
 
 /* Per-capture resources: created on start, destroyed on stop. */
 static OpusEncoder *s_opus_encoder;
@@ -218,6 +219,9 @@ static void offline_store_packet(const audio_packet_t *pkt, uint32_t *start_ts, 
         }
     } else if (*ok && pkt->len) {
         err = note_store_append(pkt->data, pkt->len);
+        if (!s_first_packet_ms) {
+            s_first_packet_ms = esp_log_timestamp();
+        }
     }
     if (err == ESP_ERR_NO_MEM) {
         if (!atomic_exchange(&s_store_full, true)) {
@@ -313,6 +317,11 @@ esp_err_t audio_pipeline_start(uint16_t stream_id, uint32_t initial_seq)
 esp_err_t audio_pipeline_start_offline(uint64_t unix_ms)
 {
     return pipeline_start(0xFFFF, 0, true, unix_ms);
+}
+
+uint32_t audio_pipeline_first_packet_ms(void)
+{
+    return s_first_packet_ms;
 }
 
 bool audio_pipeline_store_full(void)

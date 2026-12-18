@@ -96,7 +96,8 @@ static const board_button_t *s_buttons;
 static size_t s_button_count;
 static button_handle_t s_button_handles[MAX_BUTTONS];
 static uint32_t s_buttons_mask;
-static const board_imu_t *s_imu;
+/* NULL until the motion sensor finishes starting in the background. */
+#define s_imu (board_imu())
 
 static uint16_t s_next_stream_id = 1;
 
@@ -154,6 +155,11 @@ static TaskHandle_t s_upload_task;
 static RTC_DATA_ATTR bool s_clock_set; /* survives deep sleep, like the system clock */
 #define SECONDARY_PAIRING_HOLD_MS 3000
 #define UPLOAD_STREAM_ID 0xFFFF
+/* Boot timing, ms since reset (esp_log_timestamp), reported by notes.info. */
+enum { BM_APP, BM_BOARD, BM_UI, BM_BUTTONS, BM_BLE, BM_AUDIO, BM_CAPTURE, BM_COUNT };
+static const char *const s_boot_mark_names[BM_COUNT] = {"app_main", "board", "ui", "buttons", "ble", "audio_init", "capture"};
+static uint32_t s_boot_marks[BM_COUNT];
+#define BOOT_MARK(i) (s_boot_marks[(i)] = esp_log_timestamp())
 static bool s_ota_pm_locked;
 
 static bool s_battery_valid;
@@ -1097,6 +1103,14 @@ static void handle_rpc_notes_info(bool has_id, double id_num)
     cJSON_AddNumberToObject(r, "capacity_bytes", (double)note_store_capacity());
     cJSON_AddBoolToObject(r, "clock_set", s_clock_set);
     cJSON_AddBoolToObject(r, "uploading", s_upload_task != NULL);
+    cJSON_AddNumberToObject(r, "wake_cause", (double)esp_sleep_get_wakeup_causes());
+    cJSON *boot = cJSON_AddObjectToObject(r, "boot_ms");
+    for (int i = 0; boot && i < BM_COUNT; i++) {
+        cJSON_AddNumberToObject(boot, s_boot_mark_names[i], s_boot_marks[i]);
+    }
+    if (boot) {
+        cJSON_AddNumberToObject(boot, "first_audio", audio_pipeline_first_packet_ms());
+    }
     send_rpc_result(has_id, id_num, r);
 }
 
@@ -1371,6 +1385,9 @@ static void start_offline_capture(void)
         return;
     }
     s_offline_capturing = true;
+    if (!s_boot_marks[BM_CAPTURE]) {
+        BOOT_MARK(BM_CAPTURE);
+    }
     if (!s_offline_poll_timer) {
         const esp_timer_create_args_t args = {.callback = offline_poll_cb, .name = "offline_poll"};
         (void)esp_timer_create(&args, &s_offline_poll_timer);
@@ -2035,13 +2052,15 @@ static bool primary_woke_device(void)
 
 void app_main(void)
 {
+    BOOT_MARK(BM_APP);
     ESP_LOGI(TAG, "boot reset_reason=%d wakeup_causes=0x%" PRIx32,
              esp_reset_reason(), esp_sleep_get_wakeup_causes());
 
     ESP_ERROR_CHECK(init_power_management());
     ESP_ERROR_CHECK(board_init());
-    s_imu = board_imu();
+    BOOT_MARK(BM_BOARD);
     ESP_ERROR_CHECK(ui_status_init());
+    BOOT_MARK(BM_UI);
     ESP_ERROR_CHECK(init_inactivity_timer());
     ESP_ERROR_CHECK(init_handshake_timer());
     ESP_ERROR_CHECK(init_deep_sleep_timer());
@@ -2051,8 +2070,10 @@ void app_main(void)
     voice_ble_set_control_callback(ble_control_cb);
     voice_ble_set_ota_callback(ble_ota_cb);
     ESP_ERROR_CHECK(init_buttons());
+    BOOT_MARK(BM_BUTTONS);
 
     esp_err_t err = voice_ble_init(primary_woke_device());
+    BOOT_MARK(BM_BLE);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "BLE init failed: %s", esp_err_to_name(err));
         ui_status_set_error("BLE init failed");
@@ -2066,6 +2087,7 @@ void app_main(void)
     }
 
     esp_err_t audio_err = audio_pipeline_init();
+    BOOT_MARK(BM_AUDIO);
     if (audio_err != ESP_OK) {
         ESP_LOGE(TAG, "audio init failed: %s", esp_err_to_name(audio_err));
         ui_status_set_error("Audio init failed");

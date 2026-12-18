@@ -157,12 +157,22 @@ size_t board_buttons(const board_button_t **buttons)
     return sizeof(s_buttons) / sizeof(s_buttons[0]);
 }
 
+static void imu_init_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(init_imu_sensor(stick_s3_board_i2c_bus()));
+    vTaskDelete(NULL);
+}
+
 esp_err_t board_init(void)
 {
     ESP_RETURN_ON_ERROR(stick_s3_board_init(), TAG, "initialize StickS3 board");
-    i2c_master_bus_handle_t bus = stick_s3_board_i2c_bus();
-    if (bus) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(init_imu_sensor(bus));
+    /* The motion sensor takes a few hundred ms to start, so do it off the boot path:
+     * a press that wakes the stick should start recording as soon as possible. */
+    if (stick_s3_board_i2c_bus() &&
+        xTaskCreate(imu_init_task, "imu_init", 4096, NULL, 1, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "IMU init task create failed");
     }
     return ESP_OK;
 }

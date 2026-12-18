@@ -16,3 +16,8 @@ CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 
 # Sleep after 1 minute idle while connected, to save battery (notes recorded while asleep are kept offline and synced on reconnect)
 CONFIG_VOICE_STICK_DEEP_SLEEP_TIMEOUT_S=60
+
+# Faster wake from deep sleep, so less of a note is lost while the stick boots:
+# skip the 8 MB PSRAM self-test and re-checking the app image on every wake.
+CONFIG_SPIRAM_MEMTEST=n
+CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
