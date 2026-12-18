@@ -14,6 +14,7 @@
 
 #include "audio_input.h"
 #include "voice_ble.h"
+#include "note_store.h"
 
 static const char *TAG = "audio_pipeline";
 
@@ -51,6 +52,11 @@ static atomic_uint_least32_t s_seq;
 static TaskHandle_t s_audio_task;
 static TaskHandle_t s_tx_task;
 static QueueHandle_t s_tx_queue;
+
+/* Offline mode: packets go to the note store instead of BLE. */
+static bool s_offline;
+static uint64_t s_offline_unix_ms;
+static atomic_bool s_store_full;
 
 /* Per-capture resources: created on start, destroyed on stop. */
 static OpusEncoder *s_opus_encoder;
@@ -199,6 +205,29 @@ static bool send_packet_with_retry(const audio_packet_t *pkt, TickType_t deadlin
     }
 }
 
+static void offline_store_packet(const audio_packet_t *pkt, uint32_t *start_ts, bool *ok)
+{
+    esp_err_t err = ESP_OK;
+    if (pkt->flags & VOICE_BLE_FLAG_START) {
+        *start_ts = pkt->timestamp_ms;
+        err = note_store_begin(s_offline_unix_ms);
+        *ok = err == ESP_OK;
+    } else if (pkt->flags & VOICE_BLE_FLAG_END) {
+        if (*ok) {
+            err = note_store_end(pkt->timestamp_ms - *start_ts);
+        }
+    } else if (*ok && pkt->len) {
+        err = note_store_append(pkt->data, pkt->len);
+    }
+    if (err == ESP_ERR_NO_MEM) {
+        if (!atomic_exchange(&s_store_full, true)) {
+            ESP_LOGW(TAG, "note store full");
+        }
+    } else if (err != ESP_OK) {
+        ESP_LOGE(TAG, "note store write failed: %s", esp_err_to_name(err));
+    }
+}
+
 static void tx_task(void *arg)
 {
     (void)arg;
@@ -207,9 +236,20 @@ static void tx_task(void *arg)
     uint32_t tx_dropped = 0;
     bool draining = false;
     TickType_t deadline = 0;
+    uint32_t offline_start_ts = 0;
+    bool offline_ok = false;
 
     while (true) {
         if (xQueueReceive(s_tx_queue, &pkt, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        if (s_offline) {
+            offline_store_packet(&pkt, &offline_start_ts, &offline_ok);
+            if (pkt.flags == VOICE_BLE_FLAG_END && pkt.len == 0) {
+                break;
+            }
+            sent++;
             continue;
         }
 
@@ -263,7 +303,24 @@ esp_err_t audio_pipeline_init(void)
     return ESP_OK;
 }
 
+static esp_err_t pipeline_start(uint16_t stream_id, uint32_t initial_seq, bool offline, uint64_t unix_ms);
+
 esp_err_t audio_pipeline_start(uint16_t stream_id, uint32_t initial_seq)
+{
+    return pipeline_start(stream_id, initial_seq, false, 0);
+}
+
+esp_err_t audio_pipeline_start_offline(uint64_t unix_ms)
+{
+    return pipeline_start(0xFFFF, 0, true, unix_ms);
+}
+
+bool audio_pipeline_store_full(void)
+{
+    return atomic_load(&s_store_full);
+}
+
+static esp_err_t pipeline_start(uint16_t stream_id, uint32_t initial_seq, bool offline, uint64_t unix_ms)
 {
     ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "not initialized");
     if (atomic_load(&s_running)) {
@@ -281,6 +338,9 @@ esp_err_t audio_pipeline_start(uint16_t stream_id, uint32_t initial_seq)
     }
 
     xQueueReset(s_tx_queue);
+    s_offline = offline;
+    s_offline_unix_ms = unix_ms;
+    atomic_store(&s_store_full, false);
     s_stream_id = stream_id;
     atomic_store(&s_seq, initial_seq);
     opus_encoder_ctl(s_opus_encoder, OPUS_RESET_STATE);

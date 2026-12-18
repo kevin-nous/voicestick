@@ -15,6 +15,7 @@
 #include "../common/rgb_effect_params.h"
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
+#include "esp_check.h"
 #include "esp_log.h"
 #include "esp_pm.h"
 #include "esp_sleep.h"
@@ -26,6 +27,8 @@
 #include "board.h"
 #include "ui_status.h"
 #include "voice_ble.h"
+#include "note_store.h"
+#include <sys/time.h>
 
 static const char *TAG = "voice_stick";
 
@@ -76,6 +79,7 @@ typedef enum {
     APP_EVENT_OTA_PROGRESS,
     APP_EVENT_OTA_DONE,
     APP_EVENT_OTA_END,
+    APP_EVENT_OFFLINE_RELEASED,
 } app_event_type_t;
 
 typedef struct {
@@ -142,6 +146,14 @@ static int64_t s_fast_downlink_next_nop_us;
 static bool s_ota_updating;
 static bool s_pairing_open;
 static bool s_recording_pm_locked;
+/* Offline notes: recorded to flash when no host is connected, uploaded on request. */
+static bool s_offline_capturing;
+static uint32_t s_secondary_down_ms;
+static esp_timer_handle_t s_offline_poll_timer;
+static TaskHandle_t s_upload_task;
+static RTC_DATA_ATTR bool s_clock_set; /* survives deep sleep, like the system clock */
+#define SECONDARY_PAIRING_HOLD_MS 3000
+#define UPLOAD_STREAM_ID 0xFFFF
 static bool s_ota_pm_locked;
 
 static bool s_battery_valid;
@@ -166,6 +178,7 @@ static esp_timer_handle_t s_battery_refresh_timer;
 static QueueHandle_t s_app_event_queue;
 
 static void update_battery_status(void);
+static void queue_app_event(app_event_type_t type);
 static void update_ble_link_speed(void);
 static void render_display_state(void);
 static void sync_display_power(void);
@@ -1076,6 +1089,132 @@ static void handle_rpc_display_set_power(bool has_id, double id_num, const cJSON
     send_rpc_result(has_id, id_num, res);
 }
 
+static void handle_rpc_notes_info(bool has_id, double id_num)
+{
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddNumberToObject(r, "count", note_store_count());
+    cJSON_AddNumberToObject(r, "used_bytes", (double)note_store_used());
+    cJSON_AddNumberToObject(r, "capacity_bytes", (double)note_store_capacity());
+    cJSON_AddBoolToObject(r, "clock_set", s_clock_set);
+    cJSON_AddBoolToObject(r, "uploading", s_upload_task != NULL);
+    send_rpc_result(has_id, id_num, r);
+}
+
+typedef struct {
+    uint32_t seq;
+    uint32_t notes;
+    bool open;
+} upload_ctx_t;
+
+static esp_err_t upload_send(upload_ctx_t *ctx, uint8_t flags, const uint8_t *payload, size_t len)
+{
+    for (int tries = 0; tries < 200; tries++) {
+        esp_err_t err = voice_ble_send_audio(UPLOAD_STREAM_ID, ctx->seq, (uint32_t)now_timestamp_ms(),
+                                             flags, len ? payload : NULL, len);
+        if (err == ESP_OK) {
+            ctx->seq++;
+            return ESP_OK;
+        }
+        if (err == ESP_ERR_INVALID_STATE || !voice_ble_is_connected()) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
+/* START frames carry {uint64 unix_ms, uint32 note index}; END frames carry {uint32 duration_ms}. */
+static esp_err_t upload_visit(uint8_t type, const uint8_t *payload, uint16_t len, void *arg)
+{
+    upload_ctx_t *ctx = arg;
+    if (type == NOTE_STORE_REC_START) {
+        if (ctx->open) {
+            const uint32_t unknown = 0;
+            ESP_RETURN_ON_ERROR(upload_send(ctx, VOICE_BLE_FLAG_END, (const uint8_t *)&unknown, 4), TAG, "end");
+        }
+        uint8_t meta[12] = {0};
+        memcpy(meta, payload, len < 8 ? len : 8);
+        memcpy(meta + 8, &ctx->notes, 4);
+        ctx->notes++;
+        ctx->open = true;
+        return upload_send(ctx, VOICE_BLE_FLAG_START, meta, sizeof(meta));
+    }
+    if (type == NOTE_STORE_REC_END && ctx->open) {
+        ctx->open = false;
+        return upload_send(ctx, VOICE_BLE_FLAG_END, payload, len);
+    }
+    if (type == NOTE_STORE_REC_PKT && ctx->open) {
+        return upload_send(ctx, 0, payload, len);
+    }
+    return ESP_OK;
+}
+
+static void upload_task(void *arg)
+{
+    (void)arg;
+    upload_ctx_t ctx = {0};
+    (void)voice_ble_request_fast_interval();
+    esp_err_t err = note_store_foreach(upload_visit, &ctx);
+    if (err == ESP_OK && ctx.open) {
+        const uint32_t unknown = 0;
+        err = upload_send(&ctx, VOICE_BLE_FLAG_END, (const uint8_t *)&unknown, 4);
+    }
+    char data[96];
+    snprintf(data, sizeof(data), "{\"count\":%" PRIu32 ",\"ok\":%s}", ctx.notes, err == ESP_OK ? "true" : "false");
+    (void)voice_ble_send_event("notes.uploaded", now_timestamp_ms(), data);
+    ESP_LOGI(TAG, "upload finished: %s", data);
+    s_upload_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void handle_rpc_notes_upload(bool has_id, double id_num)
+{
+    if (s_upload_task || s_offline_capturing) {
+        send_rpc_error(has_id, id_num, "busy", "upload or recording in progress");
+        return;
+    }
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddNumberToObject(r, "count", note_store_count());
+    cJSON_AddNumberToObject(r, "stream_id", UPLOAD_STREAM_ID);
+    send_rpc_result(has_id, id_num, r);
+    if (note_store_count() == 0) {
+        (void)voice_ble_send_event("notes.uploaded", now_timestamp_ms(), "{\"count\":0,\"ok\":true}");
+        return;
+    }
+    if (xTaskCreatePinnedToCore(upload_task, "notes_upload", 6144, NULL, 4, &s_upload_task, 0) != pdPASS) {
+        s_upload_task = NULL;
+        ESP_LOGE(TAG, "upload task create failed");
+    }
+}
+
+static void handle_rpc_notes_clear(bool has_id, double id_num)
+{
+    if (s_upload_task || s_offline_capturing) {
+        send_rpc_error(has_id, id_num, "busy", "upload or recording in progress");
+        return;
+    }
+    esp_err_t err = note_store_clear();
+    if (err != ESP_OK) {
+        send_rpc_error(has_id, id_num, "internal", esp_err_to_name(err));
+        return;
+    }
+    send_rpc_result(has_id, id_num, cJSON_CreateObject());
+}
+
+static void handle_rpc_time_set(bool has_id, double id_num, const cJSON *params)
+{
+    uint64_t unix_ms = 0;
+    if (!json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "unix_ms"), &unix_ms) ||
+        unix_ms < 1600000000000ULL) {
+        send_rpc_error(has_id, id_num, "invalid_params", "unix_ms required");
+        return;
+    }
+    struct timeval tv = {.tv_sec = (time_t)(unix_ms / 1000), .tv_usec = (suseconds_t)((unix_ms % 1000) * 1000)};
+    settimeofday(&tv, NULL);
+    s_clock_set = true;
+    send_rpc_result(has_id, id_num, cJSON_CreateObject());
+}
+
 static void handle_control_rpc(const char *json)
 {
     cJSON *root = cJSON_Parse(json);
@@ -1178,6 +1317,14 @@ static void handle_control_rpc(const char *json)
             render_display_state();
             send_rpc_result(true, id_num, cJSON_CreateObject());
         }
+    } else if (strcmp(method, "notes.info") == 0) {
+        handle_rpc_notes_info(has_id, id_num);
+    } else if (strcmp(method, "notes.upload") == 0) {
+        handle_rpc_notes_upload(has_id, id_num);
+    } else if (strcmp(method, "notes.clear") == 0) {
+        handle_rpc_notes_clear(has_id, id_num);
+    } else if (strcmp(method, "time.set") == 0) {
+        handle_rpc_time_set(has_id, id_num, params);
     } else if (strcmp(method, "display.set") == 0) {
         handle_rpc_display_set(has_id, id_num, params);
     } else if (strcmp(method, "display.set_power") == 0) {
@@ -1187,6 +1334,76 @@ static void handle_control_rpc(const char *json)
     }
 
     cJSON_Delete(root);
+}
+
+static void offline_poll_cb(void *arg)
+{
+    (void)arg;
+    /* Backstop for releases the button driver misses (e.g. a hold that began before boot). */
+    if (s_offline_capturing && gpio_get_level(s_buttons[0].gpio) != 0) {
+        queue_app_event(APP_EVENT_OFFLINE_RELEASED);
+    }
+}
+
+static uint64_t clock_unix_ms(void)
+{
+    if (!s_clock_set) {
+        return 0;
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+}
+
+static void start_offline_capture(void)
+{
+    if (s_offline_capturing || s_audio_stream.capturing || s_ota_updating || s_upload_task) {
+        return;
+    }
+    if (acquire_recording_pm_locks() != ESP_OK) {
+        return;
+    }
+    esp_err_t err = audio_pipeline_start_offline(clock_unix_ms());
+    if (err != ESP_OK) {
+        release_recording_pm_locks();
+        ESP_LOGE(TAG, "offline capture start failed: %s", esp_err_to_name(err));
+        ui_status_set_error("Can't record");
+        return;
+    }
+    s_offline_capturing = true;
+    if (!s_offline_poll_timer) {
+        const esp_timer_create_args_t args = {.callback = offline_poll_cb, .name = "offline_poll"};
+        (void)esp_timer_create(&args, &s_offline_poll_timer);
+    }
+    if (s_offline_poll_timer) {
+        (void)esp_timer_start_periodic(s_offline_poll_timer, 100 * 1000);
+    }
+    ESP_LOGI(TAG, "offline note started");
+    ui_status_set_recording(0);
+}
+
+static void stop_offline_capture(void)
+{
+    if (!s_offline_capturing) {
+        return;
+    }
+    s_offline_capturing = false;
+    if (s_offline_poll_timer) {
+        (void)esp_timer_stop(s_offline_poll_timer);
+    }
+    (void)audio_pipeline_stop(true);
+    release_recording_pm_locks();
+    restart_inactivity_timer();
+    restart_deep_sleep_timer();
+    char text[48];
+    if (audio_pipeline_store_full()) {
+        snprintf(text, sizeof(text), "Storage full");
+        ui_status_set_error(text);
+    } else {
+        snprintf(text, sizeof(text), "Saved offline (%" PRIu32 ")", note_store_count());
+        ui_status_set_partial_text(text);
+    }
+    ESP_LOGI(TAG, "offline note stopped: %s", text);
 }
 
 static void handle_button_event(const app_event_t *event)
@@ -1207,12 +1424,30 @@ static void handle_button_event(const app_event_t *event)
              s_buttons[idx].name, down ? "down" : "up", s_buttons_mask);
     note_activity();
 
+    /* An offline note ends on release even if a host connected meanwhile. */
+    if (idx == 0 && !down && s_offline_capturing) {
+        stop_offline_capture();
+        return;
+    }
+
     if (!voice_ble_has_active_link()) {
         if (s_host_screen_off) {
             s_host_screen_off = false;
             sync_display_power();
         }
         if (idx == 0 && down && !s_audio_stream.capturing && !s_ota_updating) {
+            if (voice_ble_has_owner()) {
+                start_offline_capture();
+            } else {
+                voice_ble_open_pairing();
+            }
+        }
+        /* Holding the side button for 3 s opens pairing for another computer. */
+        if (idx == 1 && down) {
+            s_secondary_down_ms = event->timestamp_ms;
+        } else if (idx == 1 && !down && s_secondary_down_ms &&
+                   event->timestamp_ms - s_secondary_down_ms >= SECONDARY_PAIRING_HOLD_MS) {
+            s_secondary_down_ms = 0;
             voice_ble_open_pairing();
         }
         return;
@@ -1253,7 +1488,7 @@ static void enter_deep_sleep(bool low_battery)
         restart_deep_sleep_timer();
         return;
     }
-    if (s_audio_stream.capturing && !low_battery) {
+    if ((s_audio_stream.capturing || s_offline_capturing || s_upload_task) && !low_battery) {
         restart_deep_sleep_timer();
         return;
     }
@@ -1557,6 +1792,9 @@ static void app_event_task(void *arg)
         case APP_EVENT_ENTER_DEEP_SLEEP:
             enter_deep_sleep(false);
             break;
+        case APP_EVENT_OFFLINE_RELEASED:
+            stop_offline_capture();
+            break;
         case APP_EVENT_OTA_BEGIN:
             s_ota_updating = true;
             sync_display_power();
@@ -1822,6 +2060,11 @@ void app_main(void)
         ui_status_set_device_name(voice_ble_device_name());
     }
 
+    esp_err_t store_err = note_store_init();
+    if (store_err != ESP_OK) {
+        ESP_LOGE(TAG, "note store init failed: %s", esp_err_to_name(store_err));
+    }
+
     esp_err_t audio_err = audio_pipeline_init();
     if (audio_err != ESP_OK) {
         ESP_LOGE(TAG, "audio init failed: %s", esp_err_to_name(audio_err));
@@ -1832,6 +2075,12 @@ void app_main(void)
         ui_status_set_advertising();
     }
     ESP_LOGI(TAG, "Voice Stick booted (Protocol v%d)", VOICE_BLE_PROTOCOL_VERSION);
+
+    /* Woken by a press of the front button and still holding it: record straight away. */
+    if (audio_err == ESP_OK && store_err == ESP_OK && primary_woke_device() &&
+        voice_ble_has_owner() && gpio_get_level(s_buttons[0].gpio) == 0) {
+        start_offline_capture();
+    }
 
     update_battery_status();
     ESP_ERROR_CHECK(init_battery_refresh_timer());

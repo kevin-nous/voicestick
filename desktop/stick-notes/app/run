@@ -1,0 +1,5 @@
+#!/bin/bash
+# Stick Notes: receives StickS3 voice notes over Bluetooth and saves them via Hex.
+R="$(cd "$(dirname "$0")/../Resources" && pwd)"
+cd "$R"
+exec "$HOME/.local/bin/uv" run --quiet --with 'bleak>=1,<2' --with pyobjc-framework-Quartz --with pyobjc-framework-Cocoa --with pyobjc-framework-ApplicationServices python -I -u stick_notes.py >> "$HOME/Library/Logs/stick-notes.log" 2>&1

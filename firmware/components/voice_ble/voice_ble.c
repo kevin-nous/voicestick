@@ -90,6 +90,7 @@ static struct {
 /* The NimBLE host task owns pairing changes and bond storage. */
 static atomic_bool s_pairing_open;
 static bool s_has_owner;
+static bool s_wake_skips_pairing;
 static bool s_first_advertisement = true;
 static atomic_bool s_pair_on_sync;
 static ble_addr_t s_owner;
@@ -1136,7 +1137,8 @@ static void on_sync(void)
         return;
     }
 
-    const bool button = atomic_exchange(&s_pair_on_sync, false);
+    /* With an owner, a primary-button wake records an offline note instead of pairing. */
+    const bool button = atomic_exchange(&s_pair_on_sync, false) && !s_wake_skips_pairing;
     if (!s_has_owner || button) {
         set_pairing_open(true);
     }
@@ -1200,10 +1202,16 @@ static esp_err_t init_device_uuid(void)
     return ESP_OK;
 }
 
+bool voice_ble_has_owner(void)
+{
+    return s_has_owner;
+}
+
 esp_err_t voice_ble_init(bool primary_wake)
 {
     if (primary_wake) {
         s_pair_on_sync = true;
+        s_wake_skips_pairing = true;
     }
     ESP_RETURN_ON_ERROR(init_device_identity(), TAG, "device identity init failed");
 
@@ -1295,6 +1303,7 @@ void voice_ble_set_pairing_callback(voice_ble_pairing_cb_t callback)
 
 void voice_ble_open_pairing(void)
 {
+    s_wake_skips_pairing = false;
     if (!s_ble_initialized || !ble_hs_synced()) {
         s_pair_on_sync = true;
     }

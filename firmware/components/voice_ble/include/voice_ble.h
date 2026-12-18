@@ -52,6 +52,8 @@ esp_err_t voice_ble_init(bool primary_wake);
 void voice_ble_set_connection_callback(voice_ble_connection_cb_t callback);
 void voice_ble_set_pairing_callback(voice_ble_pairing_cb_t callback);
 void voice_ble_open_pairing(void);
+/* True once a host has paired; offline notes need one to upload to. */
+bool voice_ble_has_owner(void);
 void voice_ble_set_control_callback(voice_ble_control_cb_t callback);
 void voice_ble_set_stream_rx_callback(voice_ble_stream_rx_cb_t callback);
 void voice_ble_set_ota_callback(voice_ble_ota_cb_t callback);
