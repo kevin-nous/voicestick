@@ -14,6 +14,7 @@ import pathlib
 import struct
 import sys
 
+import objc
 from bleak import BleakClient, BleakScanner
 
 BASE = "8f2f0b84-6e6f-4b23-88f7-3a3ceafc51"
@@ -405,12 +406,15 @@ async def main():
         log.info("typing into focused field: %s",
                  "allowed" if accessibility_ok(prompt=True) else "needs Accessibility permission (prompted)")
     while True:
-        try:
-            dev = await find_stick()
-            if dev:
-                await session(dev)
-        except Exception:
-            log.exception("session error")
+        # Python's main thread has no run loop to empty the autorelease pool, so without this every
+        # Bluetooth advertisement seen while searching stays in memory (about 2 GB a day).
+        with objc.autorelease_pool():
+            try:
+                dev = await find_stick()
+                if dev:
+                    await session(dev)
+            except Exception:
+                log.exception("session error")
         await asyncio.sleep(3)
 
 
