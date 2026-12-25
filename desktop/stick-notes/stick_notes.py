@@ -406,8 +406,7 @@ async def main():
         log.info("typing into focused field: %s",
                  "allowed" if accessibility_ok(prompt=True) else "needs Accessibility permission (prompted)")
     while True:
-        # Python's main thread has no run loop to empty the autorelease pool, so without this every
-        # Bluetooth advertisement seen while searching stays in memory (about 2 GB a day).
+        # asyncio never drains the main thread's autorelease pool, so CoreBluetooth's objects pile up.
         with objc.autorelease_pool():
             try:
                 dev = await find_stick()
