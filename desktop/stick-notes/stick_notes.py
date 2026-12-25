@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import struct
 import sys
 
@@ -159,7 +160,146 @@ def mark_seen(packets):
         f.write(_digest(packets) + "\n")
 
 
-async def save_note(packets, started: dt.datetime, duration_ms, offline=False, clock_known=True):
+# ---------- JSONL index (notes.jsonl, one object per note, for agents) ----------
+def index_path(notes=None):
+    return (notes or NOTES) / "notes.jsonl"
+
+
+def _iso(when):
+    return when.astimezone().isoformat(timespec="seconds")
+
+
+def read_index(notes=None):
+    """All parseable index entries; a torn final line (crash mid-append) is skipped."""
+    path = index_path(notes)
+    if not path.exists():
+        return []
+    entries = []
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("id"):
+            entries.append(entry)
+    return entries
+
+
+def append_index(entry, notes=None):
+    """Append one entry unless its id is already indexed. Returns True if written.
+
+    Single O_APPEND write + fsync, so a crash can at worst tear the last line,
+    which read_index skips and the next append terminates with a newline first.
+    """
+    path = index_path(notes)
+    if entry["id"] in {e["id"] for e in read_index(notes)}:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if path.exists() and path.stat().st_size and not path.read_bytes().endswith(b"\n"):
+        line = "\n" + line
+    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+    try:
+        os.write(fd, line.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return True
+
+
+def _ogg_packets(data):
+    """Opus packets from an Ogg file (inverse of ogg_opus, for backfill digests)."""
+    packets, pos, cur = [], 0, b""
+    while pos + 27 <= len(data):
+        nseg = data[pos + 26]
+        lacing = data[pos + 27:pos + 27 + nseg]
+        body = pos + 27 + nseg
+        for length in lacing:
+            cur += data[body:body + length]
+            body += length
+            if length < 255:
+                packets.append(cur)
+                cur = b""
+        pos = body
+    return [p for p in packets if not p.startswith((b"OpusHead", b"OpusTags"))]
+
+
+_MD_HEAD = re.compile(r"^## (?:(\d{2}):(\d{2})|time unknown, synced \d{2}:\d{2}) "
+                      r"\((\d+)s(, recorded offline)?\)$")
+_MD_AUDIO = re.compile(r"^\[audio\]\(([^)]+)\)$")
+
+
+def backfill_entries(notes=None):
+    """Index entries rebuilt from the existing dated Markdown + Ogg archive."""
+    notes = notes or NOTES
+    entries = []
+    for md in sorted(notes.glob("????-??-??.md")):
+        day = dt.date.fromisoformat(md.stem)
+        synced = _iso(dt.datetime.fromtimestamp(md.stat().st_mtime))
+        section = None
+        for line in md.read_text(errors="replace").splitlines() + ["## end"]:
+            head = _MD_HEAD.match(line)
+            if head or line == "## end":
+                if section:
+                    entries.append(section)
+                section = None
+                if head:
+                    hh, mm, secs, offline = head.groups()
+                    known = hh is not None
+                    started = dt.datetime.combine(
+                        day, dt.time(int(hh), int(mm)) if known else dt.time())
+                    section = {
+                        "id": None, "recorded_at": _iso(started) if known else day.isoformat(),
+                        "unix_ms": int(started.timestamp() * 1000) if known else None,
+                        "duration_ms": int(secs) * 1000, "transcript": "",
+                        "markdown_path": md.name, "audio_path": None, "sha1": None,
+                        "source": "offline" if offline else "dictation", "synced_at": synced,
+                        "_lines": [],
+                    }
+                continue
+            if section is None:
+                continue
+            audio = _MD_AUDIO.match(line.strip())
+            if audio:
+                section["audio_path"] = audio.group(1)
+            elif line.strip():
+                section["_lines"].append(line.strip())
+        # (loop appends the final section via the "## end" sentinel)
+    for entry in entries:
+        entry["transcript"] = " ".join(entry.pop("_lines"))
+        if entry["transcript"] == "_(no speech recognised)_":
+            entry["transcript"] = ""
+        audio = notes / entry["audio_path"] if entry["audio_path"] else None
+        if audio and audio.exists():
+            entry["sha1"] = _digest(_ogg_packets(audio.read_bytes()))
+        entry["id"] = entry["sha1"] or hashlib.sha1(
+            f"{entry['recorded_at']}|{entry['transcript']}".encode()).hexdigest()
+    entries.sort(key=lambda e: (e["unix_ms"] or 0, e["recorded_at"]))
+    seen, unique = set(), []
+    for entry in entries:
+        if entry["id"] not in seen:
+            seen.add(entry["id"])
+            unique.append(entry)
+    return unique
+
+
+def rebuild_index(notes=None):
+    """Regenerate notes.jsonl from the archive, atomically. Returns entry count."""
+    notes = notes or NOTES
+    entries = backfill_entries(notes)
+    path = index_path(notes)
+    tmp = path.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n"
+                           for e in entries))
+    os.replace(tmp, path)
+    return len(entries)
+
+
+async def save_note(packets, started: dt.datetime, duration_ms, offline=False, clock_known=True,
+                    unix_ms=None):
     day = NOTES / started.strftime("%Y-%m-%d")
     (day / "audio").mkdir(parents=True, exist_ok=True)
     audio = day / "audio" / f"{started.strftime('%H%M%S')}.ogg"
@@ -175,6 +315,20 @@ async def save_note(packets, started: dt.datetime, duration_ms, offline=False, c
         f.write(f"\n## {when} ({duration_ms / 1000:.0f}s{tag})\n\n"
                 f"{text or '_(no speech recognised)_'}\n\n"
                 f"[audio]({started.strftime('%Y-%m-%d')}/audio/{audio.name})\n")
+    sha1 = _digest(packets)
+    append_index({
+        "id": sha1,
+        "recorded_at": _iso(started),
+        "unix_ms": unix_ms if unix_ms is not None
+                   else int(started.timestamp() * 1000) if clock_known else None,
+        "duration_ms": int(duration_ms),
+        "transcript": text,
+        "markdown_path": md.name,
+        "audio_path": f"{started.strftime('%Y-%m-%d')}/audio/{audio.name}",
+        "sha1": sha1,
+        "source": "offline" if offline else "dictation",
+        "synced_at": _iso(dt.datetime.now()),
+    })
     log.info("saved %s: %s", md.name, text[:120])
     return text
 
@@ -289,7 +443,8 @@ class Stick:
             return
         known = note["unix_ms"] > 0
         started = dt.datetime.fromtimestamp(note["unix_ms"] / 1000) if known else dt.datetime.now()
-        await save_note(note["packets"], started, duration_ms, offline=True, clock_known=known)
+        await save_note(note["packets"], started, duration_ms, offline=True, clock_known=known,
+                        unix_ms=note["unix_ms"] if known else None)
         mark_seen(note["packets"])
 
     async def sync_offline_notes(self):
@@ -417,21 +572,14 @@ async def main():
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         stream=sys.stdout)
+    if len(sys.argv) > 1 and sys.argv[1] == "rebuild-index":
+        # Regenerate notes.jsonl from the existing Markdown/Ogg archive.
+        target = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else NOTES
+        print(f"indexed {rebuild_index(target)} notes into {index_path(target)}")
+        sys.exit(0)
     if len(sys.argv) > 2 and sys.argv[1] == "selftest":
         # Re-mux the packets of an existing Ogg Opus file through our writer and save a note from them.
-        data, packets, pos, cur = pathlib.Path(sys.argv[2]).read_bytes(), [], 0, b""
-        while pos < len(data):
-            nseg = data[pos + 26]
-            lacing = data[pos + 27:pos + 27 + nseg]
-            body = pos + 27 + nseg
-            for l in lacing:
-                cur += data[body:body + l]
-                body += l
-                if l < 255:
-                    packets.append(cur)
-                    cur = b""
-            pos = body
-        packets = packets[2:]  # drop OpusHead and OpusTags
+        packets = _ogg_packets(pathlib.Path(sys.argv[2]).read_bytes())
         NOTES = pathlib.Path(sys.argv[3])
         print(asyncio.run(save_note(packets, dt.datetime.now(), sum(map(opus_samples_48k, packets)) // 48)))
         sys.exit(0)
